@@ -288,6 +288,12 @@ Routing is by `category`, never by title. In a real feed, "Blade Runner 2099" is
 external id (`tmdbId` for Radarr, `tvdbId` for Sonarr) — there is no fuzzy search anywhere
 in this path, and no TMDb key required.
 
+For an IMDb-only movie, presence is checked against the library's actual `imdbId`;
+Radarr's movie-list API does not support an `imdbId` filter. Before adding it,
+racearr resolves the exact IMDb ID through Radarr's `/movie/lookup/imdb` endpoint
+and requires a matching IMDb ID and a positive TMDb ID. An unavailable catalog
+identity or failed lookup is reported and refused, never guessed by title.
+
 Metrics: `racearr_watchlist_feed_probe_success{feed}`,
 `racearr_watchlist_feed_http_status{feed}`, `racearr_watchlist_feed_items{feed}`
 (**-1 = unreadable**, deliberately not 0, so "broken" cannot read as "idle"),

@@ -133,6 +133,122 @@ public class WebInfraTests
 
     private static ArrInstance RadarrInstance => new() { Kind = ArrKind.Radarr, Url = "http://arr", ApiKey = "k" };
 
+    [Theory]
+    [InlineData("""[{"tmdbId":1,"imdbId":"tt0000001"}]""", false)]
+    [InlineData("""[{"tmdbId":2,"imdbId":"tt0000002"}]""", true)]
+    [InlineData("[]", false)]
+    public async Task WatchlistClient_ImdbPresenceRequiresMatchingLibraryId(string json, bool expected)
+    {
+        var client = new WatchlistArrClient(new HttpClient(new StubHandler(json)),
+            new RacearrOptions(), NullLogger<WatchlistArrClient>.Instance);
+        var item = new WatchlistItem
+        {
+            Title = "Identity fixture", Kind = WatchlistKind.Movie, Feed = "feed1", ImdbId = "tt0000002",
+        };
+
+        var present = await client.ExistsAsync(RadarrInstance, item, CancellationToken.None);
+
+        Assert.Equal(expected, present);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"message":"unavailable"}""")]
+    public async Task WatchlistClient_UnexpectedLibraryResponseFailsClosed(string json)
+    {
+        var client = new WatchlistArrClient(new HttpClient(new StubHandler(json)),
+            new RacearrOptions(), NullLogger<WatchlistArrClient>.Instance);
+        var item = new WatchlistItem
+        {
+            Title = "Identity fixture", Kind = WatchlistKind.Movie, Feed = "feed1", ImdbId = "tt0000002",
+        };
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            client.ExistsAsync(RadarrInstance, item, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task WatchlistClient_ImdbOnlyAddResolvesExactTmdbIdBeforePosting()
+    {
+        var handler = new SequenceStubHandler(
+            request =>
+            {
+                Assert.Equal(HttpMethod.Get, request.Method);
+                Assert.Equal("/api/v3/movie/lookup/imdb", request.RequestUri!.AbsolutePath);
+                Assert.Equal("?imdbId=tt0000002", request.RequestUri.Query);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"tmdbId":2,"imdbId":"tt0000002"}"""),
+                };
+            },
+            request =>
+            {
+                Assert.Equal(HttpMethod.Post, request.Method);
+                using var body = System.Text.Json.JsonDocument.Parse(
+                    request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+                Assert.Equal(2, body.RootElement.GetProperty("tmdbId").GetInt32());
+                Assert.Equal("tt0000002", body.RootElement.GetProperty("imdbId").GetString());
+                Assert.Equal(7, body.RootElement.GetProperty("qualityProfileId").GetInt32());
+                Assert.False(body.RootElement.GetProperty("addOptions").GetProperty("searchForMissing").GetBoolean());
+                return new HttpResponseMessage(HttpStatusCode.Created);
+            });
+        var client = new WatchlistArrClient(new HttpClient(handler),
+            new RacearrOptions { WatchlistSearchOnAdd = false }, NullLogger<WatchlistArrClient>.Instance);
+        var item = new WatchlistItem
+        {
+            Title = "Identity fixture", Kind = WatchlistKind.Movie, Feed = "feed1", ImdbId = "tt0000002",
+        };
+
+        var result = await client.AddAsync(RadarrInstance, item, new ArrTarget(7, "/movies", null), CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal([HttpMethod.Get, HttpMethod.Post], handler.Methods);
+    }
+
+    [Theory]
+    [InlineData("""{"tmdbId":7,"imdbId":"tt0000007"}""")]
+    [InlineData("""{"tmdbId":0,"imdbId":"tt0000002"}""")]
+    [InlineData("{}")]
+    public async Task WatchlistClient_UnresolvedImdbIdentityNeverPosts(string json)
+    {
+        var handler = new SequenceStubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json),
+        });
+        var client = new WatchlistArrClient(new HttpClient(handler),
+            new RacearrOptions(), NullLogger<WatchlistArrClient>.Instance);
+        var item = new WatchlistItem
+        {
+            Title = "Identity fixture", Kind = WatchlistKind.Movie, Feed = "feed1", ImdbId = "tt0000002",
+        };
+
+        var result = await client.AddAsync(RadarrInstance, item, new ArrTarget(7, "/movies", null), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(HttpMethod.Get, Assert.Single(handler.Methods));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    public async Task WatchlistClient_FailedImdbLookupPreservesStatusAndNeverPosts(HttpStatusCode status)
+    {
+        var handler = new SequenceStubHandler(_ => new HttpResponseMessage(status));
+        var client = new WatchlistArrClient(new HttpClient(handler),
+            new RacearrOptions(), NullLogger<WatchlistArrClient>.Instance);
+        var item = new WatchlistItem
+        {
+            Title = "Identity fixture", Kind = WatchlistKind.Movie, Feed = "feed1", ImdbId = "tt0000002",
+        };
+
+        var result = await client.AddAsync(RadarrInstance, item, new ArrTarget(7, "/movies", null), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal((int)status, result.StatusCode);
+        Assert.Equal(HttpMethod.Get, Assert.Single(handler.Methods));
+    }
+
     [Fact]
     public async Task ArrClient_DeleteQueue_RequestsPayloadRemovalAndBlocklist()
     {

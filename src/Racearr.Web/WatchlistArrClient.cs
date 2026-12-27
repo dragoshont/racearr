@@ -50,11 +50,36 @@ public sealed class WatchlistArrClient(
     public async Task<bool> ExistsAsync(ArrInstance inst, WatchlistItem item, CancellationToken ct)
     {
         var path = inst.Kind == ArrKind.Radarr
-            ? item.TmdbId is > 0 ? $"movie?tmdbId={item.TmdbId}" : $"movie?imdbId={Uri.EscapeDataString(item.ImdbId!)}"
+            ? item.TmdbId is > 0 ? $"movie?tmdbId={item.TmdbId}" : "movie"
             : $"series?tvdbId={item.TvdbId}";
 
         var root = await GetJsonAsync(inst, path, ct);
-        return root.ValueKind == JsonValueKind.Array && root.GetArrayLength() > 0;
+        if (root.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("watchlist library response is not an array");
+
+        foreach (var entry in root.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("watchlist library entry is not an object");
+
+            if (inst.Kind == ArrKind.Radarr && item.TmdbId is not > 0)
+            {
+                // Radarr's movie-list endpoint does not filter by IMDb; compare the library itself.
+                if (entry.TryGetProperty("imdbId", out var imdb) && imdb.ValueKind == JsonValueKind.String
+                    && item.ImdbId is not null
+                    && string.Equals(imdb.GetString(), item.ImdbId, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            else
+            {
+                var field = inst.Kind == ArrKind.Radarr ? "tmdbId" : "tvdbId";
+                var wanted = inst.Kind == ArrKind.Radarr ? item.TmdbId : item.TvdbId;
+                if (entry.TryGetProperty(field, out var id) && id.TryGetInt32(out var value)
+                    && wanted is > 0 && value == wanted)
+                    return true;
+            }
+        }
+        return false;
     }
 
     /// <inheritdoc />
@@ -176,6 +201,48 @@ public sealed class WatchlistArrClient(
     /// <inheritdoc />
     public async Task<ArrMutationResult> AddAsync(ArrInstance inst, WatchlistItem item, ArrTarget target, CancellationToken ct)
     {
+        var tmdbId = item.TmdbId;
+        if (inst.Kind == ArrKind.Radarr && tmdbId is not > 0)
+        {
+            if (string.IsNullOrWhiteSpace(item.ImdbId))
+            {
+                log.LogWarning("{Instance}: watchlist movie has no usable provider identity; add refused", inst.Name);
+                return new ArrMutationResult(false, 422);
+            }
+
+            try
+            {
+                var movie = await GetJsonAsync(inst,
+                    $"movie/lookup/imdb?imdbId={Uri.EscapeDataString(item.ImdbId)}", ct);
+                if (movie.ValueKind != JsonValueKind.Object
+                    || !movie.TryGetProperty("imdbId", out var imdb) || imdb.ValueKind != JsonValueKind.String
+                    || !string.Equals(imdb.GetString(), item.ImdbId, StringComparison.OrdinalIgnoreCase)
+                    || !movie.TryGetProperty("tmdbId", out var id) || id.ValueKind != JsonValueKind.Number
+                    || !id.TryGetInt32(out var resolved) || resolved <= 0)
+                {
+                    log.LogWarning("{Instance}: IMDb lookup did not resolve an exact TMDb identity; add refused", inst.Name);
+                    return new ArrMutationResult(false, 404);
+                }
+                tmdbId = resolved;
+            }
+            catch (HttpRequestException ex)
+            {
+                var status = ex.StatusCode is { } code ? (int)code : 0;
+                log.LogWarning("{Instance}: IMDb lookup failed with HTTP {Status}; add refused", inst.Name, status);
+                return new ArrMutationResult(false, status);
+            }
+            catch (JsonException)
+            {
+                log.LogWarning("{Instance}: IMDb lookup returned invalid JSON; add refused", inst.Name);
+                return new ArrMutationResult(false, 502);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                log.LogWarning("{Instance}: IMDb lookup timed out; add refused", inst.Name);
+                return new ArrMutationResult(false, 0);
+            }
+        }
+
         // Shapes are the ones the *arr UI posts. Field names are NOT symmetric between the two:
         // Radarr keys on tmdbId, Sonarr on tvdbId; Radarr takes minimumAvailability, Sonarr takes
         // monitor + seasonFolder + seriesType. Sending the other product's fields is silently
@@ -183,15 +250,14 @@ public sealed class WatchlistArrClient(
         Dictionary<string, object?> body = inst.Kind == ArrKind.Radarr
             ? new Dictionary<string, object?>
             {
-                ["tmdbId"] = item.TmdbId,
+                ["tmdbId"] = tmdbId,
                 ["title"] = item.Title,
                 ["year"] = item.Year,
                 ["qualityProfileId"] = target.QualityProfileId,
                 ["rootFolderPath"] = target.RootFolder,
                 ["monitored"] = true,
                 ["minimumAvailability"] = "released",
-                // A watchlist entry is already released by definition of being watchable in Plex;
-                // "announced"/"inCinemas" here would make Radarr grab prereleases.
+                // A watchlist can contain future titles; preserve the released-only availability gate.
                 ["addOptions"] = new Dictionary<string, object>
                 {
                     ["searchForMissing"] = options.WatchlistSearchOnAdd,
